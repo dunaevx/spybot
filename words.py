@@ -63,7 +63,8 @@ THEMES: dict[str, list[str]] = {
 
 MIX = "Всё подряд"
 CUSTOM = "Свои слова"
-THEME_ORDER = [MIX, *THEMES.keys(), CUSTOM]
+AI = "ИИ придумает"
+THEME_ORDER = [MIX, *THEMES.keys(), CUSTOM, AI]
 
 
 def theme_words(theme: str, custom: list[str]) -> list[tuple[str, str]]:
