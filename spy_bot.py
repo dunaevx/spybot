@@ -21,8 +21,9 @@ from aiogram.types import (
     Message,
 )
 
+import ai
 from storage import Storage
-from words import CUSTOM, MIX, THEME_ORDER, theme_words
+from words import AI, CUSTOM, MIX, THEME_ORDER, theme_words
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("spybot")
@@ -104,6 +105,8 @@ RULES_TEXT = """🎲 <b>Правила игры «Шпион»</b>
 5. Мирные побеждают, когда раскрыты все шпионы. Шпионы — если угадали слово, если их не меньше, чем мирных, или если продержались все раунды.
 6. В конце игры бот называет лучшего детектива — того, кто чаще голосовал за шпионов.
 
+<b>ИИ:</b> тема «ИИ придумает» — слово сочиняет нейросеть (<code>/game ии космос</code> — на заданную тему). Если ИИ подключён, он же даёт шпиону подсказку, засчитывает догадки-синонимы и пишет смешной итог партии.
+
 <b>Игра:</b> /game [тема] — набор, /ready — старт, /vote — к голосованию, /end — стоп, /role — моя роль.
 <b>Чат:</b> /settings — настройки, /top — рейтинг, /stats — моя статистика, /words, /addword, /delword — свои слова.
 Управляют игрой ведущий (кто начал набор) и админы чата."""
@@ -125,6 +128,9 @@ class Game:
     votes: dict = field(default_factory=dict)        # голосующий -> цель (None = пропуск)
     correct_votes: dict = field(default_factory=dict)  # id -> сколько раз голосовал за шпиона
     hint_sent: bool = False
+    hint: str = ""
+    ai_topic: str = ""
+    events: list = field(default_factory=list)       # что происходило — для итога от ИИ
     registration_message_id: int | None = None
     voting_message_id: int | None = None
     start_now: asyncio.Event = field(default_factory=asyncio.Event)
@@ -147,6 +153,7 @@ class Game:
             "word": self.word, "word_theme": self.word_theme, "round_no": self.round_no,
             "correct_votes": {str(k): v for k, v in self.correct_votes.items()},
             "hint_sent": self.hint_sent, "registration_message_id": self.registration_message_id,
+            "hint": self.hint, "ai_topic": self.ai_topic, "events": self.events,
         }
 
     @classmethod
@@ -161,11 +168,13 @@ class Game:
             word=data.get("word", ""), word_theme=data.get("word_theme", ""), round_no=data.get("round_no", 0),
             correct_votes=ints(data.get("correct_votes")), hint_sent=data.get("hint_sent", False),
             registration_message_id=data.get("registration_message_id"),
+            hint=data.get("hint", ""), ai_topic=data.get("ai_topic", ""), events=data.get("events", []),
         )
 
 
 games: dict[int, Game] = {}        # chat_id -> игра (в каждом чате своя)
 player_game: dict[int, int] = {}   # user_id -> chat_id игры, в которой он участвует
+recent_words: dict[int, list] = {}  # chat_id -> последние слова, чтобы ИИ не повторялся
 bot: Bot | None = None
 storage: Storage | None = None
 BOT_USERNAME = ""
@@ -296,7 +305,10 @@ def detective_line(game: Game) -> str:
 # ====== Тексты и клавиатуры ======
 
 def registration_text(game: Game, closed: str | None = None) -> str:
-    lines = ["🎮 <b>Набор в игру «Шпион»</b>", f"🎯 Тема: <b>{html.escape(game.theme)}</b>"]
+    theme = game.theme + (f": {game.ai_topic}" if game.theme == AI and game.ai_topic else "")
+    lines = ["🎮 <b>Набор в игру «Шпион»</b>", f"🎯 Тема: <b>{html.escape(theme)}</b>"]
+    if game.theme == AI:
+        lines.append("🤖 Слово придумает ИИ" + ("" if ai.enabled() else " (ИИ не подключён — будет «Всё подряд»)"))
     if closed:
         lines.append(closed)
     else:
@@ -323,7 +335,8 @@ def registration_markup() -> InlineKeyboardMarkup:
 def role_text(game: Game, uid: int) -> str:
     if game.roles.get(uid) == SPY:
         partners = [mention(p, game.all_players[p]) for p in game.roles if game.roles[p] == SPY and p != uid]
-        theme = "" if game.theme == MIX else f"\nТема игры: <b>{html.escape(game.theme)}</b>."
+        shown = game.ai_topic if game.theme == AI else ("" if game.theme == MIX else game.theme)
+        theme = f"\nТема игры: <b>{html.escape(shown)}</b>." if shown else ""
         text = ("🕵️ Ты <b>шпион</b>! Слова ты не знаешь." + theme + "\n"
                 "Слушай обсуждение и не выдай себя. Догадался — отправь мне <code>/guess слово</code> "
                 "во время обсуждения. Попытка одна: промах — выбываешь.")
@@ -335,6 +348,8 @@ def role_text(game: Game, uid: int) -> str:
 
 
 def hint_text(game: Game) -> str:
+    if game.hint:
+        return f"💡 <b>Подсказка от ИИ</b>: {html.escape(game.hint)}\nТема слова — «{html.escape(game.word_theme)}»."
     letters = sum(ch.isalpha() for ch in game.word)
     return (f"💡 <b>Подсказка</b>: тема слова — «{html.escape(game.word_theme)}», "
             f"букв в нём {letters}, начинается на «{html.escape(game.word[0].upper())}».")
@@ -405,10 +420,21 @@ async def finish_game(game: Game, text: str, winner: str) -> None:
                f"{text}\n\n🔑 Слово было: <b>{html.escape(game.word)}</b> ({html.escape(game.word_theme)})"
                f"\n\n🧾 Роли:\n{roles_summary(game)}{detective_line(game)}\n\n📊 Рейтинг чата: /top")
     result = "победа шпионов 🕵️" if winner == SPY else "победа мирных 🕊️"
+    if ai.enabled():
+        asyncio.create_task(send_recap(game, result))
     for uid in game.all_players:
         verdict = "Ты выиграл! 🎉" if game.roles.get(uid) == winner else "Ты проиграл."
         await safe_dm(uid, f"🏁 Игра окончена: {result}. {verdict}")
     cancel_task(game)
+
+
+async def send_recap(game: Game, result: str) -> None:
+    roles = ", ".join(f"{name} — {game.roles.get(uid)}" for uid, name in game.all_players.items())
+    summary = (f"Слово: {game.word} ({game.word_theme}). Роли: {roles}. Раундов: {game.round_no}. "
+               + " ".join(game.events) + f" Итог: {result}.")
+    text = await ai.recap(summary)
+    if text:
+        await send(game.chat_id, f"🎙 <i>{html.escape(text)}</i>")
 
 
 async def stop_game(game: Game, text: str) -> None:
@@ -442,6 +468,16 @@ async def check_win(game: Game) -> bool:
 
 
 async def pick_word(game: Game) -> bool:
+    recent = recent_words.setdefault(game.chat_id, [])
+    if game.theme == AI:
+        invented = await ai.invent_word(game.ai_topic or None, recent)
+        if invented:
+            game.word, game.word_theme = invented
+            recent.append(game.word)
+            del recent[:-50]
+            return True
+        await send(game.chat_id, f"🤖 ИИ сейчас недоступен — играем «{MIX}».")
+        game.theme = MIX
     custom = await db("list_words", game.chat_id, default=[]) or []
     pool = theme_words(game.theme, custom)
     if not pool:
@@ -449,7 +485,10 @@ async def pick_word(game: Game) -> bool:
                                  "Свои слова добавляются командой /addword.")
         game.theme = MIX
         pool = theme_words(MIX, custom)
-    game.word, game.word_theme = random.choice(pool)
+    fresh = [p for p in pool if p[0] not in recent] or pool
+    game.word, game.word_theme = random.choice(fresh)
+    recent.append(game.word)
+    del recent[:-50]
     return True
 
 
@@ -485,6 +524,7 @@ async def discussion_phase(game: Game) -> None:
                "Ведущий может сразу перейти к голосованию: /vote")
     if game.round_no >= 2 and game.cfg["hint"] and not game.hint_sent:
         game.hint_sent = True
+        game.hint = await ai.spy_hint(game.word, game.word_theme) or ""
         for uid in game.alive_spies():
             await safe_dm(uid, hint_text(game))
         await persist(game)
@@ -535,6 +575,7 @@ async def resolve_voting(game: Game) -> bool:
     role = game.roles[out]
     icon = "🕵️ Это был шпион!" if role == SPY else "🕊️ Это был мирный житель."
     await send(game.chat_id, f"❌ Выбывает {mention(out, name)} ({top_votes} гол.). {icon}")
+    game.events.append(f"Раунд {game.round_no}: голосованием выгнали {name} ({role})")
     await safe_dm(out, "Ты выбыл. Можешь следить за игрой, но не подсказывай 🤐")
     if await check_win(game):
         return True
@@ -610,6 +651,15 @@ async def cmd_start_private(message: Message):
         "/rules — правила, /stats — твоя статистика")
 
 
+def parse_game_args(arg: str | None) -> tuple[str | None, str]:
+    """/game ии космос -> (AI, "космос"); /game еда -> ("Еда", "")."""
+    arg = (arg or "").strip()
+    first, _, rest = arg.partition(" ")
+    if normalize(first) in ("ии", "ai", "ии:", "нейро", "нейросеть"):
+        return AI, rest.strip()[:60]
+    return match_theme(arg), ""
+
+
 def match_theme(arg: str | None) -> str | None:
     if not arg:
         return None
@@ -627,8 +677,8 @@ async def cmd_game(message: Message, command: CommandObject | None = None):
         await message.reply("Игра в этом чате уже идёт. Остановить: /end")
         return
     cfg = await load_settings(chat_id)
-    theme = match_theme(command.args if command else None) or cfg["theme"]
-    game = Game(chat_id=chat_id, host_id=message.from_user.id, cfg=cfg, theme=theme)
+    theme, topic = parse_game_args(command.args if command else None)
+    game = Game(chat_id=chat_id, host_id=message.from_user.id, cfg=cfg, theme=theme or cfg["theme"], ai_topic=topic)
     games[chat_id] = game
     sent = await message.answer(registration_text(game), reply_markup=registration_markup())
     game.registration_message_id = sent.message_id
@@ -726,12 +776,22 @@ async def cmd_guess(message: Message, command: CommandObject):
         return
 
     name = game.players[uid]
-    if normalize(guess) == normalize(game.word):
+    correct = normalize(guess) == normalize(game.word)
+    if not correct and ai.enabled():
+        await message.answer("🤔 Проверяю...")
+        if game.phase != "discussion" or uid not in game.players:
+            return
+        correct = bool(await ai.same_meaning(guess, game.word))
+        if game.phase == "finished" or uid not in game.players:
+            return
+    if correct:
+        game.events.append(f"Шпион {name} угадал слово, назвав «{guess}»")
         await message.answer("🎯 В точку!")
         await finish_game(game, f"🎯 Шпион {mention(uid, name)} угадал слово! <b>Победа шпионов!</b>", SPY)
         return
 
     game.players.pop(uid)
+    game.events.append(f"Шпион {name} ошибся с догадкой «{guess}» и выбыл")
     await message.answer("❌ Мимо. Ты выбываешь.")
     await send(game.chat_id,
                f"❌ Шпион {mention(uid, name)} попытался угадать слово («{html.escape(guess)}») и ошибся. Он выбывает!")
@@ -954,7 +1014,7 @@ async def on_startup(bot: Bot):
     me = await bot.get_me()
     BOT_USERNAME = me.username or ""
     await bot.set_my_commands([
-        BotCommand(command="game", description="Начать набор (можно с темой: /game еда)"),
+        BotCommand(command="game", description="Набор: /game еда или /game ии космос"),
         BotCommand(command="ready", description="Закончить набор и начать"),
         BotCommand(command="vote", description="Перейти к голосованию"),
         BotCommand(command="end", description="Остановить игру"),
@@ -969,10 +1029,11 @@ async def on_startup(bot: Bot):
         BotCommand(command="rules", description="Правила игры"),
     ])
     await restore_games()
-    log.info("Бот @%s запущен", BOT_USERNAME)
+    log.info("Бот @%s запущен. ИИ: %s", BOT_USERNAME, ai.AI_MODEL if ai.enabled() else "выключен")
 
 
 async def on_shutdown(bot: Bot):
+    await ai.close()
     if storage:
         await storage.close()
 
