@@ -26,7 +26,7 @@ SCHEMA = [
 
 PG_CONNECT_ATTEMPTS = 20
 PG_RETRY_DELAY = 3
-PG_QUERY_ATTEMPTS = 4
+PG_QUERY_ATTEMPTS = 20
 
 
 class Storage:
@@ -81,7 +81,8 @@ class Storage:
         for attempt in range(1, PG_QUERY_ATTEMPTS + 1):
             try:
                 return await getattr(self.pg, method)(self._pg_sql(sql), *args)
-            except (OSError, asyncpg.PostgresConnectionError, asyncpg.InterfaceError) as e:
+            except (OSError, asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError,
+                    asyncpg.InterfaceError) as e:
                 if attempt == PG_QUERY_ATTEMPTS:
                     raise
                 log.info("Повтор запроса к Postgres (%s), попытка %s", e, attempt)
